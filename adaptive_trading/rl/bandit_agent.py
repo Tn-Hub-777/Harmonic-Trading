@@ -20,12 +20,20 @@ class ContextualBanditAgent:
             seed=config.seed,
         )
 
-    def fit(self, state_matrix: np.ndarray, reward_table: np.ndarray) -> dict[str, float]:
+    def fit(
+        self,
+        state_matrix: np.ndarray,
+        reward_table: np.ndarray,
+        action_mask: np.ndarray | None = None,
+    ) -> dict[str, float]:
         clipped_rewards = np.clip(
             reward_table.astype(np.float32),
             -self.config.reward_clip,
             self.config.reward_clip,
         )
+        if action_mask is not None:
+            action_mask = action_mask.astype(bool)
+            clipped_rewards = np.where(action_mask, clipped_rewards, -self.config.reward_clip)
         self.model.fit(
             features=state_matrix,
             targets=clipped_rewards,
@@ -40,9 +48,40 @@ class ContextualBanditAgent:
     def predict_scores(self, state_matrix: np.ndarray) -> np.ndarray:
         return self.model.predict(state_matrix)
 
-    def choose_actions(self, state_matrix: np.ndarray) -> list[str]:
-        action_indices = self.predict_scores(state_matrix).argmax(axis=1)
+    def _masked_scores(self, scores: np.ndarray, action_mask: np.ndarray | None) -> np.ndarray:
+        if action_mask is None:
+            return scores
+
+        masked_scores = scores.copy()
+        invalid_mask = ~action_mask.astype(bool)
+        masked_scores[invalid_mask] = -np.inf
+
+        no_valid_actions = ~action_mask.any(axis=1)
+        if np.any(no_valid_actions):
+            masked_scores[no_valid_actions, 0] = 0.0
+
+        return masked_scores
+
+    def choose_actions(
+        self,
+        state_matrix: np.ndarray,
+        action_mask: np.ndarray | None = None,
+    ) -> list[str]:
+        scores = self.predict_scores(state_matrix)
+        masked_scores = self._masked_scores(scores, action_mask)
+        action_indices = masked_scores.argmax(axis=1)
         return [self.config.action_names[int(index)] for index in action_indices]
+
+    def choose_action_with_metadata(
+        self,
+        state_matrix: np.ndarray,
+        action_mask: np.ndarray | None = None,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        scores = self.predict_scores(state_matrix)
+        raw_indices = scores.argmax(axis=1)
+        masked_scores = self._masked_scores(scores, action_mask)
+        chosen_indices = masked_scores.argmax(axis=1)
+        return scores, raw_indices, chosen_indices
 
     def save(self, path: Path) -> None:
         self.model.save(path)
