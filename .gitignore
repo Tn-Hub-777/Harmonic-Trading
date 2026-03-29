@@ -1,0 +1,15 @@
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.env
+.venv/
+venv/
+
+# Generated artifacts
+artifacts/pattern_gallery/
+artifacts/pattern_gallery_zip_src/
+artifacts/pattern_gallery_zip_src_svg/
+artifacts/*.json
+artifacts/*.csv
+artifacts/*.npz
