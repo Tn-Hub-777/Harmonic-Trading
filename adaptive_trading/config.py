@@ -69,6 +69,7 @@ class RLConfig:
     invalid_action_penalty: float = 0.25
     reward_clip: float = 3.0
     action_names: tuple[str, ...] = ("skip", "buy", "sell")
+    hard_mask_actions: bool = True
     seed: int = 42
 
 
@@ -77,6 +78,19 @@ class BacktestConfig:
     train_ratio: float = 0.7
     validation_ratio: float = 0.15
     max_hold_bars: int = 48
+
+
+@dataclass(slots=True)
+class PortfolioConfig:
+    starting_balance: float = 100.0
+    base_risk_per_trade: float = 0.02
+    min_risk_per_trade: float = 0.005
+    max_risk_per_trade: float = 0.03
+    target_risk_reward: float = 2.0
+    confidence_weight: float = 0.5
+    risk_reward_weight: float = 0.5
+    commission_per_trade: float = 0.0
+    min_balance: float = 1.0
 
 
 @dataclass(slots=True)
@@ -92,6 +106,27 @@ class ArtifactConfig:
 
 
 @dataclass(slots=True)
+class PatternGalleryConfig:
+    enabled: bool = True
+    output_dir: Path = Path("pattern_gallery")
+    manifest_file: str = "gallery_manifest.csv"
+    class_members_file: str = "neural_class_members.csv"
+    summary_file: str = "summary.json"
+    harmonic_context_bars: dict[str, int] = field(
+        default_factory=lambda: {"5m": 72, "15m": 72, "1h": 72}
+    )
+    harmonic_forward_bars: dict[str, int] = field(
+        default_factory=lambda: {"5m": 12, "15m": 8, "1h": 4}
+    )
+    neural_context_bars: int = 64
+    neural_forward_bars: int = 0
+    neural_cluster_count: int = 6
+    neural_examples_per_class: int = 12
+    chart_width: int = 1280
+    chart_height: int = 720
+
+
+@dataclass(slots=True)
 class PipelineConfig:
     data: DataConfig = field(default_factory=DataConfig)
     features: FeatureConfig = field(default_factory=FeatureConfig)
@@ -99,5 +134,6 @@ class PipelineConfig:
     neural: NeuralConfig = field(default_factory=NeuralConfig)
     rl: RLConfig = field(default_factory=RLConfig)
     backtest: BacktestConfig = field(default_factory=BacktestConfig)
+    portfolio: PortfolioConfig = field(default_factory=PortfolioConfig)
     artifacts: ArtifactConfig = field(default_factory=ArtifactConfig)
-
+    gallery: PatternGalleryConfig = field(default_factory=PatternGalleryConfig)

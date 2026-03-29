@@ -12,6 +12,8 @@ from .data import load_market_data
 from .detectors import HarmonicSignalDetector, NonHarmonicNeuralDetector
 from .features import build_feature_frame
 from .feedback import build_detector_feedback, compute_trade_metrics, ensure_output_dir, save_json
+from .pattern_gallery import PatternGalleryBuilder
+from .portfolio import PortfolioManager
 from .rl import ContextualBanditAgent
 from .schemas import TradeOutcome, TradePlan
 from .simulation import make_skip_outcome, simulate_trade
@@ -71,6 +73,94 @@ class TradingResearchPipeline:
             direction="backward",
         )
         return event_frame.dropna(subset=["master_index"]).reset_index(drop=True)
+
+    def build_state_frame(
+        self,
+        event_frame: pd.DataFrame,
+        market_feature_columns: list[str],
+        harmonic_signals: pd.DataFrame,
+        neural_signals: pd.DataFrame,
+    ) -> tuple[pd.DataFrame, list[str]]:
+        event_frame = event_frame.copy()
+        state_feature_columns = list(market_feature_columns)
+        self.signal_prefixes = []
+
+        for timeframe in self.config.data.timeframes:
+            prefix = f"harmonic_{timeframe}"
+            self.signal_prefixes.append(prefix)
+            timeframe_signals = harmonic_signals.loc[harmonic_signals["timeframe"] == timeframe].copy()
+            event_frame, slot_features = self._merge_signal_slot(
+                event_frame=event_frame,
+                signal_frame=timeframe_signals,
+                prefix=prefix,
+                active_minutes=self.config.harmonic.active_minutes[timeframe],
+                extra_numeric_columns=["raw_confidence"],
+                extra_text_columns=["pattern"],
+            )
+            state_feature_columns.extend(slot_features)
+
+        nn_active_minutes = TIMEFRAME_MINUTES[self.config.data.master_timeframe] * max(
+            self.config.neural.inference_stride,
+            6,
+        )
+        self.signal_prefixes.append("nn")
+        event_frame, nn_slot_features = self._merge_signal_slot(
+            event_frame=event_frame,
+            signal_frame=neural_signals,
+            prefix="nn",
+            active_minutes=nn_active_minutes,
+            extra_numeric_columns=["long_probability", "short_probability", "skip_probability"],
+            extra_text_columns=[],
+        )
+        state_feature_columns.extend(nn_slot_features)
+
+        long_confidence_columns = []
+        short_confidence_columns = []
+        direction_strength_columns = []
+        for prefix in self.signal_prefixes:
+            long_column = f"{prefix}_long_confidence"
+            short_column = f"{prefix}_short_confidence"
+            strength_column = f"{prefix}_direction_strength"
+
+            event_frame[long_column] = np.where(
+                event_frame[f"{prefix}_direction_code"] > 0,
+                event_frame[f"{prefix}_confidence"],
+                0.0,
+            )
+            event_frame[short_column] = np.where(
+                event_frame[f"{prefix}_direction_code"] < 0,
+                event_frame[f"{prefix}_confidence"],
+                0.0,
+            )
+            event_frame[strength_column] = (
+                event_frame[f"{prefix}_direction_code"] * event_frame[f"{prefix}_confidence"]
+            )
+            long_confidence_columns.append(long_column)
+            short_confidence_columns.append(short_column)
+            direction_strength_columns.append(strength_column)
+
+        event_frame["long_signal_count"] = sum(
+            (event_frame[f"{prefix}_direction_code"] > 0).astype(np.float32) for prefix in self.signal_prefixes
+        )
+        event_frame["short_signal_count"] = sum(
+            (event_frame[f"{prefix}_direction_code"] < 0).astype(np.float32) for prefix in self.signal_prefixes
+        )
+        event_frame["best_long_confidence"] = event_frame[long_confidence_columns].max(axis=1)
+        event_frame["best_short_confidence"] = event_frame[short_confidence_columns].max(axis=1)
+        event_frame["detector_bias"] = event_frame[direction_strength_columns].sum(axis=1)
+        event_frame["consensus_strength"] = event_frame["best_long_confidence"] - event_frame["best_short_confidence"]
+
+        state_feature_columns.extend(
+            [
+                "long_signal_count",
+                "short_signal_count",
+                "best_long_confidence",
+                "best_short_confidence",
+                "detector_bias",
+                "consensus_strength",
+            ]
+        )
+        return event_frame, state_feature_columns
 
     def _merge_signal_slot(
         self,
@@ -288,8 +378,10 @@ class TradingResearchPipeline:
 
             buy_plan = self._choose_plan(row, direction="long")
             sell_plan = self._choose_plan(row, direction="short")
+            buy_valid = buy_plan is not None
+            sell_valid = sell_plan is not None
 
-            if buy_plan is None:
+            if not buy_valid:
                 buy_reward = -self.config.rl.invalid_action_penalty
             else:
                 buy_reward = simulate_trade(
@@ -300,7 +392,7 @@ class TradingResearchPipeline:
                     timestamp=timestamp,
                 ).reward_r
 
-            if sell_plan is None:
+            if not sell_valid:
                 sell_reward = -self.config.rl.invalid_action_penalty
             else:
                 sell_reward = simulate_trade(
@@ -314,12 +406,28 @@ class TradingResearchPipeline:
             reward_rows.append(
                 {
                     "reward_skip": 0.0,
+                    "mask_skip": 1.0,
+                    "mask_buy": float(buy_valid),
+                    "mask_sell": float(sell_valid),
                     **self._plan_payload("buy", buy_plan, buy_reward),
                     **self._plan_payload("sell", sell_plan, sell_reward),
                 }
             )
 
         return pd.concat([event_frame.reset_index(drop=True), pd.DataFrame(reward_rows)], axis=1)
+
+    def _row_action_mask(self, row: pd.Series, portfolio: PortfolioManager | None = None) -> np.ndarray:
+        can_trade = True if portfolio is None else portfolio.can_trade()
+        return np.array(
+            [
+                [
+                    True,
+                    bool(row.get("mask_buy", 0.0)) and can_trade,
+                    bool(row.get("mask_sell", 0.0)) and can_trade,
+                ]
+            ],
+            dtype=bool,
+        )
 
     def _plan_from_row(self, row: pd.Series, action: str) -> TradePlan | None:
         source = row.get(f"{action}_plan_source", "")
@@ -376,15 +484,28 @@ class TradingResearchPipeline:
         event_master_indices = test_event_frame["master_index"].to_numpy(dtype=np.int64)
         trades: list[dict[str, Any]] = []
         pointer = 0
+        portfolio = PortfolioManager(self.config.portfolio)
 
         while pointer < len(test_event_frame):
             row = test_event_frame.iloc[pointer]
             state_matrix = test_event_frame.iloc[[pointer]][state_feature_columns].to_numpy(dtype=np.float32)
-            scores = agent.predict_scores(state_matrix)[0]
-            action = self.config.rl.action_names[int(scores.argmax())]
+            action_mask = self._row_action_mask(row, portfolio=portfolio)
+            if self.config.rl.hard_mask_actions:
+                scores, raw_indices, chosen_indices = agent.choose_action_with_metadata(
+                    state_matrix,
+                    action_mask=action_mask,
+                )
+            else:
+                scores, raw_indices, chosen_indices = agent.choose_action_with_metadata(state_matrix)
+
+            scores = scores[0]
+            raw_action = self.config.rl.action_names[int(raw_indices[0])]
+            action = self.config.rl.action_names[int(chosen_indices[0])]
+            action_was_masked = raw_action != action
 
             if action == "skip":
                 outcome = make_skip_outcome(row["time"])
+                snapshot = portfolio.settle(outcome, plan=None)
                 payload = outcome.to_dict()
                 payload.update(
                     {
@@ -392,9 +513,15 @@ class TradingResearchPipeline:
                         "policy_skip_score": float(scores[0]),
                         "policy_buy_score": float(scores[1]),
                         "policy_sell_score": float(scores[2]),
+                        "raw_policy_action": raw_action,
+                        "executed_policy_action": action,
+                        "action_was_masked": action_was_masked,
+                        "valid_buy_plan": bool(row.get("mask_buy", 0.0)),
+                        "valid_sell_plan": bool(row.get("mask_sell", 0.0)),
                         "pattern": "",
                     }
                 )
+                payload.update(snapshot.to_dict())
                 trades.append(payload)
                 pointer += 1
                 continue
@@ -402,6 +529,7 @@ class TradingResearchPipeline:
             plan = self._plan_from_row(row, action)
             if plan is None:
                 outcome = self._invalid_action_outcome(row, action)
+                snapshot = portfolio.settle(outcome, plan=None)
                 payload = outcome.to_dict()
                 payload.update(
                     {
@@ -409,9 +537,15 @@ class TradingResearchPipeline:
                         "policy_skip_score": float(scores[0]),
                         "policy_buy_score": float(scores[1]),
                         "policy_sell_score": float(scores[2]),
+                        "raw_policy_action": raw_action,
+                        "executed_policy_action": action,
+                        "action_was_masked": action_was_masked,
+                        "valid_buy_plan": bool(row.get("mask_buy", 0.0)),
+                        "valid_sell_plan": bool(row.get("mask_sell", 0.0)),
                         "pattern": "",
                     }
                 )
+                payload.update(snapshot.to_dict())
                 trades.append(payload)
                 pointer += 1
                 continue
@@ -423,6 +557,7 @@ class TradingResearchPipeline:
                 max_hold_bars=self.config.backtest.max_hold_bars,
                 timestamp=row["time"],
             )
+            snapshot = portfolio.settle(outcome, plan=plan)
             payload = outcome.to_dict()
             payload.update(
                 {
@@ -430,9 +565,15 @@ class TradingResearchPipeline:
                     "policy_skip_score": float(scores[0]),
                     "policy_buy_score": float(scores[1]),
                     "policy_sell_score": float(scores[2]),
+                    "raw_policy_action": raw_action,
+                    "executed_policy_action": action,
+                    "action_was_masked": action_was_masked,
+                    "valid_buy_plan": bool(row.get("mask_buy", 0.0)),
+                    "valid_sell_plan": bool(row.get("mask_sell", 0.0)),
                     "pattern": str(plan.metadata.get("pattern", "")),
                 }
             )
+            payload.update(snapshot.to_dict())
             trades.append(payload)
 
             exit_index = int(outcome.metadata.get("exit_index", row["master_index"]))
@@ -472,87 +613,15 @@ class TradingResearchPipeline:
         if event_frame.empty:
             raise RuntimeError("No detector signals were produced, so the RL state set is empty.")
 
-        state_feature_columns = list(market_feature_columns)
-        self.signal_prefixes = []
-
-        for timeframe in self.config.data.timeframes:
-            prefix = f"harmonic_{timeframe}"
-            self.signal_prefixes.append(prefix)
-            timeframe_signals = harmonic_signals.loc[harmonic_signals["timeframe"] == timeframe].copy()
-            event_frame, slot_features = self._merge_signal_slot(
-                event_frame=event_frame,
-                signal_frame=timeframe_signals,
-                prefix=prefix,
-                active_minutes=self.config.harmonic.active_minutes[timeframe],
-                extra_numeric_columns=["raw_confidence"],
-                extra_text_columns=["pattern"],
-            )
-            state_feature_columns.extend(slot_features)
-
-        nn_active_minutes = TIMEFRAME_MINUTES[self.config.data.master_timeframe] * max(
-            self.config.neural.inference_stride,
-            6,
-        )
-        self.signal_prefixes.append("nn")
-        event_frame, nn_slot_features = self._merge_signal_slot(
+        event_frame, state_feature_columns = self.build_state_frame(
             event_frame=event_frame,
-            signal_frame=neural_signals,
-            prefix="nn",
-            active_minutes=nn_active_minutes,
-            extra_numeric_columns=["long_probability", "short_probability", "skip_probability"],
-            extra_text_columns=[],
-        )
-        state_feature_columns.extend(nn_slot_features)
-        event_frame = event_frame.copy()
-
-        long_confidence_columns = []
-        short_confidence_columns = []
-        direction_strength_columns = []
-        for prefix in self.signal_prefixes:
-            long_column = f"{prefix}_long_confidence"
-            short_column = f"{prefix}_short_confidence"
-            strength_column = f"{prefix}_direction_strength"
-
-            event_frame[long_column] = np.where(
-                event_frame[f"{prefix}_direction_code"] > 0,
-                event_frame[f"{prefix}_confidence"],
-                0.0,
-            )
-            event_frame[short_column] = np.where(
-                event_frame[f"{prefix}_direction_code"] < 0,
-                event_frame[f"{prefix}_confidence"],
-                0.0,
-            )
-            event_frame[strength_column] = (
-                event_frame[f"{prefix}_direction_code"] * event_frame[f"{prefix}_confidence"]
-            )
-            long_confidence_columns.append(long_column)
-            short_confidence_columns.append(short_column)
-            direction_strength_columns.append(strength_column)
-
-        event_frame["long_signal_count"] = sum(
-            (event_frame[f"{prefix}_direction_code"] > 0).astype(np.float32) for prefix in self.signal_prefixes
-        )
-        event_frame["short_signal_count"] = sum(
-            (event_frame[f"{prefix}_direction_code"] < 0).astype(np.float32) for prefix in self.signal_prefixes
-        )
-        event_frame["best_long_confidence"] = event_frame[long_confidence_columns].max(axis=1)
-        event_frame["best_short_confidence"] = event_frame[short_confidence_columns].max(axis=1)
-        event_frame["detector_bias"] = event_frame[direction_strength_columns].sum(axis=1)
-        event_frame["consensus_strength"] = event_frame["best_long_confidence"] - event_frame["best_short_confidence"]
-
-        state_feature_columns.extend(
-            [
-                "long_signal_count",
-                "short_signal_count",
-                "best_long_confidence",
-                "best_short_confidence",
-                "detector_bias",
-                "consensus_strength",
-            ]
+            market_feature_columns=market_feature_columns,
+            harmonic_signals=harmonic_signals,
+            neural_signals=neural_signals,
         )
 
         event_frame = self._score_event_frame(event_frame, master_frame=feature_frame)
+        state_feature_columns.extend(["mask_skip", "mask_buy", "mask_sell"])
 
         train_events = event_frame.loc[event_frame["time"] <= train_cutoff].reset_index(drop=True)
         test_events = event_frame.loc[event_frame["time"] > validation_cutoff].reset_index(drop=True)
@@ -566,6 +635,7 @@ class TradingResearchPipeline:
         rl_summary = rl_agent.fit(
             state_matrix=train_events[state_feature_columns].to_numpy(dtype=np.float32),
             reward_table=train_events[["reward_skip", "reward_buy", "reward_sell"]].to_numpy(dtype=np.float32),
+            action_mask=train_events[["mask_skip", "mask_buy", "mask_sell"]].to_numpy(dtype=bool),
         )
 
         backtest_frame = self._run_backtest(
@@ -585,6 +655,15 @@ class TradingResearchPipeline:
         backtest_frame.to_csv(self.output_dir / self.config.artifacts.trade_file, index=False)
         neural_detector.save(self.output_dir / self.config.artifacts.neural_model_file)
         rl_agent.save(self.output_dir / self.config.artifacts.rl_model_file)
+        gallery_summary = PatternGalleryBuilder(
+            repo_root=self.repo_root,
+            pipeline_config=self.config,
+            artifact_root=self.output_dir,
+        ).build(
+            market_frames=market_frames,
+            harmonic_signals=harmonic_signals,
+            neural_signals=neural_signals,
+        )
 
         metrics = {
             "symbol": self.config.data.symbol,
@@ -597,9 +676,17 @@ class TradingResearchPipeline:
             "state_feature_count": int(len(state_feature_columns)),
             "train_cutoff": str(train_cutoff),
             "validation_cutoff": str(validation_cutoff),
+            "portfolio": {
+                "starting_balance": float(self.config.portfolio.starting_balance),
+                "base_risk_per_trade": float(self.config.portfolio.base_risk_per_trade),
+                "min_risk_per_trade": float(self.config.portfolio.min_risk_per_trade),
+                "max_risk_per_trade": float(self.config.portfolio.max_risk_per_trade),
+            },
+            "hard_mask_actions": bool(self.config.rl.hard_mask_actions),
             "neural_training": neural_summary,
             "rl_training": rl_summary,
             "backtest": trade_metrics,
+            "pattern_gallery": gallery_summary,
         }
         save_json(self.output_dir / self.config.artifacts.metrics_file, metrics)
         save_json(

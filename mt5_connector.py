@@ -8,6 +8,7 @@ LOGIN = 103185444
 PASSWORD = "_qBu5fXg"
 SERVER = "MetaQuotes-Demo"
 
+
 def initialize():
     if not mt5.initialize():
         print("Initialize failed:", mt5.last_error())
@@ -32,7 +33,7 @@ def get_rates_from_date(symbol, timeframe, year=2010):
         return None
 
     df = pd.DataFrame(rates)
-    df['time'] = pd.to_datetime(df['time'], unit='s')
+    df["time"] = pd.to_datetime(df["time"], unit="s")
 
     return df
 
@@ -46,7 +47,7 @@ def get_recent_rates(symbol, timeframe, n=500):
         return None
 
     df = pd.DataFrame(rates)
-    df['time'] = pd.to_datetime(df['time'], unit='s')
+    df["time"] = pd.to_datetime(df["time"], unit="s")
 
     return df
 

@@ -69,6 +69,7 @@ class HarmonicSignalDetector:
                         "pattern": pattern["pattern"],
                         "raw_confidence": float(pattern["confidence"]),
                         "d_price": float(pattern["D_price"]),
+                        "signal_index": signal_index,
                     },
                 )
                 signals.append(signal.to_dict())

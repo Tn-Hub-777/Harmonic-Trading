@@ -223,6 +223,10 @@ class NonHarmonicNeuralDetector:
                         "long_probability": float(probabilities[row_position, LABEL_LONG]),
                         "short_probability": float(probabilities[row_position, LABEL_SHORT]),
                         "skip_probability": float(probabilities[row_position, LABEL_SKIP]),
+                        "signal_index": int(master_index),
+                        "window_start_index": int(master_index - self.config.window_size),
+                        "window_end_index": int(master_index),
+                        "pattern_class": "long_setup" if direction == "long" else "short_setup",
                     },
                 )
 
