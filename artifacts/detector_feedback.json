@@ -1,0 +1,12 @@
+{
+  "5m:bat": {
+    "trades": 1.0,
+    "win_rate": 1.0,
+    "avg_reward": 0.33628200072911224
+  },
+  "non_harmonic_neural_net:5m": {
+    "trades": 10.0,
+    "win_rate": 0.3,
+    "avg_reward": -0.10000000000001108
+  }
+}

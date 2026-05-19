@@ -1,0 +1,36 @@
+{
+  "symbol": "XAUUSD",
+  "market_rows": 49952,
+  "harmonic_signal_count": 13,
+  "neural_signal_count": 1119,
+  "event_count": 1132,
+  "train_event_count": 721,
+  "test_event_count": 280,
+  "state_feature_count": 103,
+  "train_cutoff": "2025-12-10 19:35:00",
+  "validation_cutoff": "2026-01-21 13:40:00",
+  "neural_training": {
+    "samples": 2907,
+    "label_distribution": {
+      "2": 998,
+      "0": 910,
+      "1": 999
+    },
+    "avg_long_reward": 0.05350916087627411,
+    "avg_short_reward": 0.06580039858818054,
+    "final_loss": 1.738227407137553
+  },
+  "rl_training": {
+    "final_loss": 1.84850013256073,
+    "epochs": 2.0
+  },
+  "backtest": {
+    "events": 276,
+    "executed_trades": 217,
+    "skip_count": 59,
+    "win_rate": 0.018433179723502304,
+    "avg_reward_r": -0.2403857972316636,
+    "total_reward_r": -52.163717999271,
+    "profit_factor": 0.10831251283297438
+  }
+}
