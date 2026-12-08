@@ -4,9 +4,9 @@ import MetaTrader5 as mt5
 import pandas as pd
 
 # 🔹 PUT YOUR DEMO ACCOUNT DETAILS HERE
-LOGIN = 103185444
-PASSWORD = "_qBu5fXg"
-SERVER = "MetaQuotes-Demo"
+LOGIN = 1234567890
+PASSWORD = "1234567890@password"
+SERVER = "Trading_Setup_Demo_Server"
 
 
 def initialize():
