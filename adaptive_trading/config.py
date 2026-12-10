@@ -33,11 +33,13 @@ class FeatureConfig:
 
 @dataclass(slots=True)
 class HarmonicConfig:
-    patterns: tuple[str, ...] = ("gartley", "bat", "butterfly", "crab", "shark")
+    patterns: tuple[str, ...] = ("gartley", "bat", "butterfly", "crab")
     active_minutes: dict[str, int] = field(
         default_factory=lambda: {"5m": 60, "15m": 180, "1h": 480}
     )
-    confidence_floor: float = 0.35
+    # Re-using detector feedback from a previous run's TEST period leaks the test set into
+    # training. Off by default; only enable with feedback produced on train/validation data.
+    use_feedback: bool = False
 
 
 @dataclass(slots=True)
@@ -82,7 +84,7 @@ class BacktestConfig:
 
 @dataclass(slots=True)
 class PortfolioConfig:
-    starting_balance: float = 100.0
+    starting_balance: float = 1000.0
     base_risk_per_trade: float = 0.02
     min_risk_per_trade: float = 0.005
     max_risk_per_trade: float = 0.03

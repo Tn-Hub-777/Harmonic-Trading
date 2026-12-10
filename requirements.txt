@@ -1,2 +1,5 @@
-numpy>=2.0
-pandas>=2.2
+numpy>=2.0,<3
+pandas>=2.2,<4
+python-dotenv>=1.0
+MetaTrader5>=5.0.45; sys_platform == "win32"
+pytest>=8

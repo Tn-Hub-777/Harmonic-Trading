@@ -2,96 +2,62 @@ from __future__ import annotations
 
 import pandas as pd
 
-from harmonic.pattern_engine import HarmonicEngine
+from trading.strategy import HarmonicStrategy, StrategyConfig
 
 from ..config import HarmonicConfig
 from ..schemas import TradingSignal
 from ..simulation import compute_risk_reward
 
+SIGNAL_COLUMNS = [
+    "timestamp", "source", "timeframe", "direction", "confidence", "risk_reward", "entry", "stop_loss",
+    "target_1", "target_2", "pattern", "raw_confidence", "d_price", "signal_index", "pivot_indices",
+]
+
 
 class HarmonicSignalDetector:
-    def __init__(
-        self,
-        config: HarmonicConfig,
-        reliability_lookup: dict[str, dict[str, float]] | None = None,
-    ) -> None:
+    """Wraps the causal trading.strategy.HarmonicStrategy for the research pipeline.
+
+    Signals are timestamped at the CLOSE of the bar that confirmed the D pivot.
+    ``reliability_lookup`` (detector feedback) is only applied when explicitly enabled,
+    and must never come from the test period.
+    """
+
+    def __init__(self, config: HarmonicConfig, reliability_lookup: dict[str, dict[str, float]] | None = None) -> None:
         self.config = config
-        self.engine = HarmonicEngine(list(config.patterns))
         self.reliability_lookup = reliability_lookup or {}
 
     def _calibrated_confidence(self, timeframe: str, pattern: str, raw_confidence: float) -> float:
-        feedback_key = f"{timeframe}:{pattern}"
-        feedback = self.reliability_lookup.get(feedback_key, {})
+        feedback = self.reliability_lookup.get(f"{timeframe}:{pattern}")
+        if not feedback:
+            return float(raw_confidence)
         win_rate = float(feedback.get("win_rate", 0.5))
-        confidence = raw_confidence * (0.6 + 0.8 * win_rate)
-        return max(self.config.confidence_floor, min(confidence, 0.99))
+        return max(0.0, min(raw_confidence * (0.6 + 0.8 * win_rate), 0.99))
 
     def detect(self, frames: dict[str, pd.DataFrame]) -> pd.DataFrame:
-        signals: list[dict[str, object]] = []
-
+        rows: list[dict[str, object]] = []
         for timeframe, frame in frames.items():
-            patterns = self.engine.detect(frame)
-
-            for pattern in patterns:
-                signal_index = int(pattern["index"])
-                if signal_index >= len(frame):
-                    continue
-
-                timestamp = frame.iloc[signal_index]["time"]
-                direction = "long" if pattern["direction"] == "bullish" else "short"
-                entry = float(pattern["PRZ"]["mid"])
-                stop_loss = float(pattern["risk"]["stop_loss"])
-                target_1 = float(pattern["risk"]["tp1"])
-                target_2 = float(pattern["risk"]["tp2"])
-                risk_reward = float(compute_risk_reward(entry, stop_loss, target_1))
-
-                if risk_reward <= 0.0:
-                    continue
-
-                confidence = self._calibrated_confidence(
-                    timeframe=timeframe,
-                    pattern=str(pattern["pattern"]),
-                    raw_confidence=float(pattern["confidence"]),
-                )
-
+            strategy = HarmonicStrategy(StrategyConfig(patterns=tuple(self.config.patterns)), timeframe=timeframe)
+            for sig in strategy.generate_signals(frame):
                 signal = TradingSignal(
-                    timestamp=timestamp,
+                    timestamp=sig.signal_time,
                     source="harmonic_rule_engine",
                     timeframe=timeframe,
-                    direction=direction,
-                    confidence=confidence,
-                    risk_reward=risk_reward,
-                    entry=entry,
-                    stop_loss=stop_loss,
-                    target_1=target_1,
-                    target_2=target_2,
+                    direction=sig.direction,
+                    confidence=self._calibrated_confidence(timeframe, sig.pattern, sig.confidence),
+                    risk_reward=float(compute_risk_reward(sig.reference_price, sig.stop_loss, sig.tp1)),
+                    entry=sig.reference_price,
+                    stop_loss=sig.stop_loss,
+                    target_1=sig.tp1,
+                    target_2=sig.tp2,
                     metadata={
-                        "pattern": pattern["pattern"],
-                        "raw_confidence": float(pattern["confidence"]),
-                        "d_price": float(pattern["D_price"]),
-                        "signal_index": signal_index,
+                        "pattern": sig.pattern,
+                        "raw_confidence": sig.confidence,
+                        "d_price": sig.d_price,
+                        "signal_index": sig.bar_index,
+                        "pivot_indices": "-".join(map(str, sig.pivot_indices)),
                     },
                 )
-                signals.append(signal.to_dict())
-
-        if not signals:
-            return pd.DataFrame(
-                columns=[
-                    "timestamp",
-                    "source",
-                    "timeframe",
-                    "direction",
-                    "confidence",
-                    "risk_reward",
-                    "entry",
-                    "stop_loss",
-                    "target_1",
-                    "target_2",
-                    "pattern",
-                    "raw_confidence",
-                    "d_price",
-                ]
-            )
-
-        signal_frame = pd.DataFrame(signals)
-        return signal_frame.sort_values("timestamp").reset_index(drop=True)
+                rows.append(signal.to_dict())
+        if not rows:
+            return pd.DataFrame(columns=SIGNAL_COLUMNS)
+        return pd.DataFrame(rows).sort_values("timestamp").reset_index(drop=True)

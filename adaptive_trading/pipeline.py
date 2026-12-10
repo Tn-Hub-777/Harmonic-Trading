@@ -43,6 +43,8 @@ class TradingResearchPipeline:
         )
 
     def _load_feedback_lookup(self) -> dict[str, dict[str, float]]:
+        if not self.config.harmonic.use_feedback:
+            return {}
         feedback_path = self.output_dir / self.config.artifacts.detector_feedback_file
         if not feedback_path.exists():
             return {}
@@ -65,13 +67,15 @@ class TradingResearchPipeline:
             return pd.DataFrame()
 
         unique_times = pd.Index(pd.concat(timestamp_series).drop_duplicates().sort_values())
-        event_frame = pd.DataFrame({"time": unique_times})
+        event_frame = pd.DataFrame({"event_time": pd.to_datetime(unique_times)})
+        # Attach the latest master bar that had CLOSED by the event time (no partial bars).
         event_frame = pd.merge_asof(
-            event_frame.sort_values("time"),
-            feature_frame.sort_values("time"),
-            on="time",
+            event_frame.sort_values("event_time"),
+            feature_frame.drop(columns=["time"]).sort_values("close_time"),
+            left_on="event_time",
+            right_on="close_time",
             direction="backward",
-        )
+        ).rename(columns={"event_time": "time"})
         return event_frame.dropna(subset=["master_index"]).reset_index(drop=True)
 
     def build_state_frame(
@@ -593,7 +597,13 @@ class TradingResearchPipeline:
         )
         train_cutoff, validation_cutoff = self._split_cutoffs(feature_frame)
 
-        train_frame = feature_frame.loc[feature_frame["time"] <= train_cutoff].reset_index(drop=True)
+        # Out-of-fold split: the neural net is fit on the first half of the training window
+        # and the RL policy is trained only on events AFTER that, so it learns from
+        # out-of-sample NN predictions (same as it will see in the test period).
+        nn_cutoff = feature_frame["time"].iloc[int(len(feature_frame) * self.config.backtest.train_ratio / 2)]
+        train_frame = feature_frame.loc[feature_frame["time"] <= nn_cutoff].reset_index(drop=True)
+        purge = pd.Timedelta(minutes=TIMEFRAME_MINUTES[self.config.data.master_timeframe]
+                             * self.config.backtest.max_hold_bars)
         feedback_lookup = self._load_feedback_lookup()
 
         harmonic_detector = HarmonicSignalDetector(
@@ -623,7 +633,10 @@ class TradingResearchPipeline:
         event_frame = self._score_event_frame(event_frame, master_frame=feature_frame)
         state_feature_columns.extend(["mask_skip", "mask_buy", "mask_sell"])
 
-        train_events = event_frame.loc[event_frame["time"] <= train_cutoff].reset_index(drop=True)
+        # Purge events whose reward labels would be simulated into the validation period.
+        train_events = event_frame.loc[
+            (event_frame["time"] > nn_cutoff + purge) & (event_frame["time"] <= train_cutoff - purge)
+        ].reset_index(drop=True)
         test_events = event_frame.loc[event_frame["time"] > validation_cutoff].reset_index(drop=True)
         if train_events.empty or test_events.empty:
             raise RuntimeError("The train/test split left no RL events in one side of the timeline.")
@@ -674,6 +687,7 @@ class TradingResearchPipeline:
             "train_event_count": int(len(train_events)),
             "test_event_count": int(len(test_events)),
             "state_feature_count": int(len(state_feature_columns)),
+            "nn_train_cutoff": str(nn_cutoff),
             "train_cutoff": str(train_cutoff),
             "validation_cutoff": str(validation_cutoff),
             "portfolio": {

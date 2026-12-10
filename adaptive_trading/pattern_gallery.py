@@ -10,8 +10,6 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from harmonic.swing_detector import detect_swings
-
 from .config import PatternGalleryConfig, PipelineConfig
 
 EPSILON = 1e-9
@@ -150,8 +148,8 @@ class PatternGalleryBuilder:
 
         return summary
 
-    def _locate_signal_index(self, frame: pd.DataFrame, signal: pd.Series) -> int | None:
-        explicit_index = signal.get("signal_index")
+    def _locate_signal_index(self, frame: pd.DataFrame, signal: pd.Series, trust_index: bool = True) -> int | None:
+        explicit_index = signal.get("signal_index") if trust_index else None
         if explicit_index is not None and not pd.isna(explicit_index):
             index = int(explicit_index)
             if 0 <= index < len(frame):
@@ -183,22 +181,24 @@ class PatternGalleryBuilder:
     def _harmonic_swings(
         self,
         frame: pd.DataFrame,
-        signal_index: int,
+        signal: pd.Series,
         window_start_index: int,
     ) -> list[tuple[int, float, str]]:
-        swings = detect_swings(frame)
-        for position, swing in enumerate(swings):
-            if swing[0] != signal_index:
-                continue
-            if position < 4:
-                return []
-            labels = ["X", "A", "B", "C", "D"]
-            selected = swings[position - 4 : position + 1]
-            return [
-                (int(index - window_start_index), float(price), label)
-                for label, (index, price, _) in zip(labels, selected)
-            ]
-        return []
+        raw = str(signal.get("pivot_indices", "") or "")
+        try:
+            indices = [int(x) for x in raw.split("-") if x != ""]
+        except ValueError:
+            return []
+        if len(indices) != 5:
+            return []
+        is_long = str(signal.get("direction")) == "long"
+        points = []
+        for k, (label, index) in enumerate(zip(["X", "A", "B", "C", "D"], indices)):
+            # Long patterns: X, B, D are lows; short patterns: X, B, D are highs.
+            use_low = (k % 2 == 0) == is_long
+            price = float(frame.iloc[index]["low" if use_low else "high"])
+            points.append((int(index - window_start_index), price, label))
+        return points
 
     def _price_lines(self, signal: pd.Series) -> list[tuple[str, float, str]]:
         return [
@@ -347,7 +347,7 @@ class PatternGalleryBuilder:
             lookforward = int(self.config.harmonic_forward_bars[timeframe])
             start = max(0, signal_index - lookback)
             window, local_index = self._window_slice(frame, signal_index, lookback, lookforward)
-            swings = self._harmonic_swings(frame, signal_index, window_start_index=start)
+            swings = self._harmonic_swings(frame, signal, window_start_index=start)
 
             folder = self.output_dir / "harmonic" / timeframe / _slugify(pattern)
             filename = f"{_timestamp_label(signal['timestamp'])}_{signal['direction']}_{signal_index:07d}.svg"
@@ -451,7 +451,9 @@ class PatternGalleryBuilder:
         frame = market_frames[master_timeframe]
         neural_signals = neural_signals.copy()
         neural_signals["signal_index"] = [
-            self._locate_signal_index(frame, signal)
+            # Neural signal_index refers to the feature frame (after warm-up rows were
+            # dropped), not the raw bars - locate by timestamp instead.
+            self._locate_signal_index(frame, signal, trust_index=False)
             for _, signal in neural_signals.iterrows()
         ]
         neural_signals = neural_signals.dropna(subset=["signal_index"]).copy()

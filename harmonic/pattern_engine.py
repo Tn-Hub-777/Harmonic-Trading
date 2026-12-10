@@ -1,44 +1,62 @@
-# harmonic/pattern_engine.py
+"""Causal XABCD harmonic pattern engine.
 
-from .swing_detector import detect_swings
+Patterns are evaluated every time the alternating swing sequence changes, using
+only swings confirmed so far. A detection is stamped at ``confirmed_index`` - the
+bar at whose close the D pivot became known - never at the D bar itself.
+"""
+from __future__ import annotations
+
+from .config import DEFAULT_PATTERNS, PATTERN_RULES
+from .deduplicator import remove_duplicates
 from .pattern_rules import validate_pattern
 from .prz import calculate_prz
-from .risk_manager import compute_risk
-from .deduplicator import remove_duplicates
+from .swing_detector import Swing, detect_swings, iter_zigzag
+
+
+def _alternates(points: tuple[Swing, ...]) -> bool:
+    return all(points[k].kind != points[k + 1].kind for k in range(len(points) - 1))
+
 
 class HarmonicEngine:
+    def __init__(self, patterns=DEFAULT_PATTERNS, swing_window: int = 3, ratio_tolerance: float = 0.05) -> None:
+        unknown = set(patterns) - set(PATTERN_RULES)
+        if unknown:
+            raise ValueError(f"Unknown harmonic patterns: {sorted(unknown)}")
+        self.patterns = tuple(patterns)
+        self.swing_window = swing_window
+        self.ratio_tolerance = ratio_tolerance
 
-    def __init__(self, patterns):
-        self.patterns = patterns
+    def detect(self, df) -> list[dict]:
+        swings = detect_swings(df, window=self.swing_window)
+        found: list[dict] = []
+        last_snapshot = None
 
-    def detect(self, df):
-        swings = detect_swings(df)
-        found = []
+        for confirmed_index, snapshot in iter_zigzag(swings):
+            if len(snapshot) < 5 or snapshot == last_snapshot:
+                continue
+            last_snapshot = snapshot
+            if not _alternates(snapshot):
+                continue
+            X, A, B, C, D = snapshot
+            direction = "long" if D.kind == "L" else "short"
+            prices = (X.price, A.price, B.price, C.price, D.price)
 
-        if len(swings) < 5:
-            return []
-
-        for i in range(len(swings) - 4):
-            idxs = swings[i:i+5]
-            prices = [p[1] for p in idxs]
-
-            for pattern in self.patterns:
-                result = validate_pattern(pattern, prices)
-
-                if result:
-                    direction = "bullish" if prices[-1] < prices[-2] else "bearish"
-                    prz = calculate_prz(pattern, prices)
-                    risk = compute_risk(prices, direction)
-
-                    found.append({
-                        "pattern": pattern,
+            for name in self.patterns:
+                result = validate_pattern(name, prices, tol=self.ratio_tolerance)
+                if result is None:
+                    continue
+                found.append(
+                    {
+                        "pattern": name,
                         "direction": direction,
                         "confidence": result["confidence"],
                         "ratios": result["ratios"],
-                        "D_price": prices[-1],
-                        "PRZ": prz,
-                        "risk": risk,
-                        "index": idxs[-1][0]
-                    })
-
+                        "prices": prices,
+                        "pivot_indices": (X.index, A.index, B.index, C.index, D.index),
+                        "D_price": D.price,
+                        "D_index": D.index,
+                        "confirmed_index": confirmed_index,
+                        "PRZ": calculate_prz(name, prices),
+                    }
+                )
         return remove_duplicates(found)

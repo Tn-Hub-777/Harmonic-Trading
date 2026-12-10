@@ -1,13 +1,20 @@
-# harmonic/fib_utils.py
+"""Ratio helpers. Tolerance is *relative* to the rule bounds, so wide and narrow
+rules are treated consistently (the old absolute +-0.03 made Gartley unreachable)."""
 
-import numpy as np
+EPSILON = 1e-12
 
-def fib_ratio(p1, p2, p3):
-    return abs(p3 - p2) / (abs(p2 - p1) + 1e-9)
 
-def in_range(val, min_val, max_val, tol=0.03):
-    return (min_val - tol) <= val <= (max_val + tol)
+def leg_ratio(p1: float, p2: float, p3: float) -> float:
+    """|p3 - p2| / |p2 - p1|."""
+    return abs(p3 - p2) / (abs(p2 - p1) + EPSILON)
 
-def ratio_error(val, min_val, max_val):
-    mid = (min_val + max_val) / 2
-    return abs(val - mid)
+
+def in_range(value: float, low: float, high: float, tol: float) -> bool:
+    return low * (1.0 - tol) <= value <= high * (1.0 + tol)
+
+
+def normalized_error(value: float, low: float, high: float, tol: float) -> float:
+    """0 at the centre of the band, 1 at the tolerance edge."""
+    mid = (low + high) / 2.0
+    half_width = (high - low) / 2.0 + tol * mid
+    return min(abs(value - mid) / (half_width + EPSILON), 1.0)

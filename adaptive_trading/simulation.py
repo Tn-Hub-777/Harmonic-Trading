@@ -65,14 +65,33 @@ def simulate_trade(
     max_hold_bars: int,
     timestamp: Any,
 ) -> TradeOutcome:
-    entry = float(plan.entry)
+    """Research-pipeline simulator (R units, costs excluded - use trading.backtest for $ results).
+
+    The decision is made at the close of ``entry_index``; the trade is filled at the OPEN
+    of the next bar (the old version assumed a fill at ``plan.entry`` without checking
+    price ever traded there). If that open is already past the stop or target the trade
+    is not taken.
+    """
     stop_loss = float(plan.stop_loss)
     target_1 = float(plan.target_1)
     target_2 = float(plan.target_2)
+    fill_index = int(entry_index) + 1
+    if fill_index >= len(master_frame):
+        return make_skip_outcome(timestamp)
+    entry = float(master_frame.iloc[fill_index]["open"])
+    if plan.direction == "long":
+        invalid = entry <= stop_loss or entry >= target_1
+    else:
+        invalid = entry >= stop_loss or entry <= target_1
+    if invalid:
+        outcome = make_skip_outcome(timestamp)
+        outcome.status = "invalid_at_fill"
+        outcome.metadata = {"exit_index": fill_index}
+        return outcome
     risk_unit = abs(entry - stop_loss) + EPSILON
     max_index = min(int(entry_index + max_hold_bars), len(master_frame) - 1)
 
-    for bars_held, frame_index in enumerate(range(entry_index + 1, max_index + 1), start=1):
+    for bars_held, frame_index in enumerate(range(fill_index, max_index + 1), start=1):
         candle = master_frame.iloc[frame_index]
         high = float(candle["high"])
         low = float(candle["low"])

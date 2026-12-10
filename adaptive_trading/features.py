@@ -26,9 +26,11 @@ def compute_market_features(
 ) -> pd.DataFrame:
     frame = df.copy()
     feature_frame = pd.DataFrame({"time": frame["time"]})
+    # A bar's features are only known once the bar has CLOSED.
+    feature_frame["close_time"] = frame["close_time"] if "close_time" in frame.columns else frame["time"]
 
     if include_raw_columns:
-        for column in ["open", "high", "low", "close", "tickvol", "vol", "spread", "timeframe"]:
+        for column in ["open", "high", "low", "close", "tickvol", "vol", "spread", "timeframe", "time_utc"]:
             if column in frame.columns:
                 feature_frame[column] = frame[column]
 
@@ -63,8 +65,8 @@ def compute_market_features(
     feature_frame[f"{prefix}rsi"] = _compute_rsi(close, config.rsi_period) / 100.0
     feature_frame[f"{prefix}hour_sin"] = np.sin(2.0 * np.pi * frame["time"].dt.hour / 24.0)
     feature_frame[f"{prefix}hour_cos"] = np.cos(2.0 * np.pi * frame["time"].dt.hour / 24.0)
-    feature_frame[f"{prefix}dow_sin"] = np.sin(2.0 * np.pi * frame["time"].dt.dayofweek / 7.0)
-    feature_frame[f"{prefix}dow_cos"] = np.cos(2.0 * np.pi * frame["time"].dt.dayofweek / 7.0)
+    feature_frame[f"{prefix}dow_sin"] = np.sin(2.0 * np.pi * frame["time"].dt.day_of_week / 7.0)
+    feature_frame[f"{prefix}dow_cos"] = np.cos(2.0 * np.pi * frame["time"].dt.day_of_week / 7.0)
 
     if "tickvol" in frame.columns:
         tickvol = frame["tickvol"].fillna(0.0).astype(float)
@@ -111,19 +113,26 @@ def build_feature_frame(
             prefix=f"{timeframe}_",
             include_raw_columns=False,
         )
-        merged = pd.merge_asof(
-            merged.sort_values("time"),
-            higher_features.sort_values("time"),
-            on="time",
-            direction="backward",
+        # Join on CLOSE times: a 5m bar closing at 10:05 may only see the 1h bar that
+        # closed at or before 10:05 (the old join on open time leaked up to 55 minutes).
+        higher_features = higher_features.drop(columns=["time"]).rename(
+            columns={"close_time": f"{timeframe}_close_time"}
         )
+        merged = pd.merge_asof(
+            merged.sort_values("close_time"),
+            higher_features.sort_values(f"{timeframe}_close_time"),
+            left_on="close_time",
+            right_on=f"{timeframe}_close_time",
+            direction="backward",
+        ).drop(columns=[f"{timeframe}_close_time"])
 
-    merged["master_index"] = np.arange(len(merged), dtype=np.int64)
-    merged = merged.dropna().reset_index(drop=True)
+    merged = merged.dropna(subset=[c for c in merged.columns if c != "spread"]).reset_index(drop=True)
     merged["master_index"] = np.arange(len(merged), dtype=np.int64)
 
     excluded_columns = {
         "time",
+        "close_time",
+        "time_utc",
         "open",
         "high",
         "low",
