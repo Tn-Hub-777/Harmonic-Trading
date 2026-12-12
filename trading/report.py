@@ -105,7 +105,8 @@ def summarize(trades: pd.DataFrame, starting_equity: float, start, end) -> dict:
     gross = float(trades["gross_pnl"].sum())
     out.update({
         "win_rate": round(float((trades.net_pnl > 0).mean()), 4),
-        "profit_factor": round(float(wins.sum() / -losses.sum()), 3) if len(losses) else float("inf"),
+        # No losing trade: report a large finite number so the JSON stays standards-compliant.
+        "profit_factor": round(float(wins.sum() / -losses.sum()), 3) if len(losses) else 999.0,
         "expectancy_r": round(float(trades["r_multiple"].mean()), 4),
         "expectancy_usd": round(float(trades["net_pnl"].mean()), 4),
         "avg_bars_held": round(float(trades["bars_held"].mean()), 1),
@@ -138,7 +139,15 @@ class TrialRegistry:
     def load(self) -> list[dict]:
         if not self.path.exists():
             return []
-        return [json.loads(line) for line in self.path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        rows = []
+        for line in self.path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            try:
+                rows.append(json.loads(line))
+            except ValueError:
+                continue  # a torn line from a crash must not hide every other trial
+        return rows
 
     def stats(self, dataset: str = "dev") -> tuple[int, float]:
         latest: dict[str, float] = {}

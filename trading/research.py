@@ -6,12 +6,14 @@ import itertools
 import json
 import logging
 from dataclasses import replace
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pandas as pd
 
 from .backtest import Backtester, BacktestConfig, CostModel
-from .marketdata import load_timeframe
+from .audit import AuditLog
+from .marketdata import DEFAULT_FILES, load_timeframe
 from .report import TrialRegistry, deflated_sharpe, evaluate_gates, summarize
 from .strategy import HarmonicStrategy, StrategyConfig
 
@@ -25,9 +27,22 @@ def split_dev_holdout(bars: pd.DataFrame, holdout_fraction: float = HOLDOUT_FRAC
     return bars.iloc[:cut].reset_index(drop=True), bars.iloc[cut:].reset_index(drop=True)
 
 
-def trial_key(timeframe: str, strat: StrategyConfig, bt: BacktestConfig, costs: CostModel) -> str:
+class HoldoutReuseError(RuntimeError):
+    pass
+
+
+def file_fingerprint(path: Path) -> dict:
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            digest.update(chunk)
+    return {"file": Path(path).name, "bytes": Path(path).stat().st_size, "sha256": digest.hexdigest()}
+
+
+def trial_key(timeframe: str, strat: StrategyConfig, bt: BacktestConfig, costs: CostModel,
+              max_rows: int | None = None) -> str:
     payload = json.dumps({"tf": timeframe, "s": strat.to_dict(), "risk": bt.risk_per_trade,
-                          "c": costs.to_dict()}, sort_keys=True, default=str)
+                          "c": costs.to_dict(), "rows": max_rows}, sort_keys=True, default=str)
     return hashlib.sha1(payload.encode()).hexdigest()[:12]
 
 
@@ -49,6 +64,8 @@ def run_backtest(
     max_rows: int | None = None,
     folds: int = 5,
     record_trial: bool = True,
+    allow_holdout_reuse: bool = False,
+    reason: str = "backtest run",
 ) -> dict:
     strat_cfg = strat_cfg or StrategyConfig()
     bt_cfg = bt_cfg or BacktestConfig()
@@ -57,10 +74,17 @@ def run_backtest(
     dev, holdout = split_dev_holdout(bars_all)
     bars = holdout if dataset == "holdout" else dev
     registry = TrialRegistry(out_dir / "trials.jsonl")
-    if dataset == "holdout" and registry.holdout_uses() > 0:
-        log.warning("The holdout has already been evaluated %d time(s). Re-using it after changing "
-                    "parameters turns it into another dev set - results are no longer unbiased.",
-                    registry.holdout_uses())
+    audit = AuditLog(out_dir / "research_audit.jsonl", actor="research")
+    previous_uses = registry.holdout_uses()
+    if dataset == "holdout" and previous_uses > 0:
+        if not allow_holdout_reuse:
+            audit.record("holdout_refused", f"holdout already evaluated {previous_uses} time(s)",
+                         timeframe=timeframe, strategy=strat_cfg.to_dict())
+            raise HoldoutReuseError(
+                f"The holdout was already evaluated {previous_uses} time(s). Re-using it turns it into another "
+                "dev set. Pass --allow-holdout-reuse to run anyway (the gates file will record the reuse and the "
+                "live guard will refuse real money).")
+        log.warning("Re-using the holdout (use #%d) - results are no longer unbiased.", previous_uses + 1)
 
     start, end = bars["time"].iloc[0], bars["time"].iloc[-1]
     trades, info, signals = _run(bars, timeframe, strat_cfg, bt_cfg, costs)
@@ -84,7 +108,7 @@ def run_backtest(
                               "expectancy_r": fs["expectancy_r"], "sharpe_annual": fs["sharpe_annual"],
                               "profit_factor": fs["profit_factor"]})
 
-    key = trial_key(timeframe, strat_cfg, bt_cfg, costs)
+    key = trial_key(timeframe, strat_cfg, bt_cfg, costs, max_rows)
     if record_trial:
         registry.record(key, {"timeframe": timeframe, **strat_cfg.to_dict()}, summary["sharpe_daily"],
                         "holdout" if dataset == "holdout" else "dev")
@@ -101,16 +125,32 @@ def run_backtest(
         "execution": info, "summary": summary, "cost_stress": stress, "folds": fold_rows,
         "overfitting": {"n_trials_dev": n_trials, "sharpe_var_across_trials": sr_var, "deflated_sharpe": dsr},
         "gates": gates,
+        "data": file_fingerprint(Path(data_dir) / DEFAULT_FILES[timeframe]),
+        "holdout_use_number": previous_uses + 1 if dataset == "holdout" else None,
+        "max_rows": max_rows,
     }
     target = out_dir / f"backtest_{timeframe}_{dataset}"
     target.mkdir(parents=True, exist_ok=True)
     trades.to_csv(target / "trades.csv", index=False)
     pd.DataFrame([s.to_dict() for s in signals]).to_csv(target / "signals.csv", index=False)
     (target / "report.json").write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")
+    report_sha = hashlib.sha256((target / "report.json").read_bytes()).hexdigest()
     if dataset == "holdout":
-        (out_dir / "go_live_gates.json").write_text(
-            json.dumps({"timeframe": timeframe, "trial_key": key, "strategy": strat_cfg.to_dict(),
-                        **gates}, indent=2, default=str), encoding="utf-8")
+        gates_payload = {"timeframe": timeframe, "trial_key": key, "strategy": strat_cfg.to_dict(),
+                         "holdout_use_number": previous_uses + 1, "data": report["data"],
+                         "report_sha256": report_sha, **gates}
+        if max_rows:
+            gates_payload["passed"] = False
+            gates_payload["note"] = "holdout evaluated on a truncated dataset (--max-rows) - not valid for go-live"
+        gates_path = out_dir / "go_live_gates.json"
+        if gates_path.exists():  # keep the previous verdict for rollback/audit
+            gates_path.replace(out_dir / f"go_live_gates.{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}.json")
+        gates_path.write_text(json.dumps(gates_payload, indent=2, default=str), encoding="utf-8")
+    audit.record("backtest", reason, dataset=dataset, timeframe=timeframe, trial_key=key,
+                 strategy=strat_cfg.to_dict(), costs=costs.to_dict(), data=report["data"], max_rows=max_rows,
+                 trades=summary["trades"], sharpe_annual=summary["sharpe_annual"], net_pnl=summary["net_pnl"],
+                 gates_passed=gates["passed"], report_sha256=report_sha,
+                 holdout_use_number=report["holdout_use_number"])
     return report
 
 
@@ -120,13 +160,14 @@ def run_sweep(data_dir: Path, out_dir: Path, timeframe: str, grid: dict[str, lis
     bars, _ = split_dev_holdout(load_timeframe(data_dir, timeframe, max_rows=max_rows))
     registry = TrialRegistry(out_dir / "trials.jsonl")
     start, end = bars["time"].iloc[0], bars["time"].iloc[-1]
+    audit = AuditLog(out_dir / "research_audit.jsonl", actor="research")
     rows = []
     keys = list(grid)
     for values in itertools.product(*(grid[k] for k in keys)):
         cfg = replace(base, **dict(zip(keys, values)))
         trades, _, _ = _run(bars, timeframe, cfg, bt_cfg, costs)
         s = summarize(trades, bt_cfg.starting_equity, start, end)
-        registry.record(trial_key(timeframe, cfg, bt_cfg, costs), {"timeframe": timeframe, **cfg.to_dict()},
+        registry.record(trial_key(timeframe, cfg, bt_cfg, costs, max_rows), {"timeframe": timeframe, **cfg.to_dict()},
                         s["sharpe_daily"], "dev")
         rows.append({**dict(zip(keys, values)), "trades": s["trades"], "expectancy_r": s["expectancy_r"],
                      "sharpe_annual": s["sharpe_annual"], "profit_factor": s["profit_factor"],
@@ -135,4 +176,7 @@ def run_sweep(data_dir: Path, out_dir: Path, timeframe: str, grid: dict[str, lis
     target = out_dir / f"sweep_{timeframe}.csv"
     target.parent.mkdir(parents=True, exist_ok=True)
     frame.to_csv(target, index=False)
+    audit.record("sweep", "parameter sensitivity sweep on dev data", timeframe=timeframe, grid=grid,
+                 combos=len(frame), robustness=float((frame["sharpe_annual"] > 0).mean()) if len(frame) else 0.0,
+                 data=file_fingerprint(Path(data_dir) / DEFAULT_FILES[timeframe]))
     return frame

@@ -7,6 +7,9 @@ __pycache__/
 
 # Secrets - never commit
 .env
+.env.*
+!.env.example
+.claude/settings.local.json
 *.env.local
 
 # Runtime output (generated, machine-specific)

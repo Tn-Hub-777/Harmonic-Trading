@@ -143,6 +143,47 @@ Run a fire drill on demo before relying on it: temporarily set `KILL_DAILY_LOSS=
 - For a reliable 24/5 setup, use a Windows VPS near your broker's server.
 - Install MT5 and this repo on the VPS, then run `install_tasks.ps1` there.
 
+## Audit trail and rollback
+
+Every decision is written with a reason to a hash-chained audit log. This covers each signal taken or skipped (with every pre-trade check), each order, verification, rollback, kill-switch event, broker-side close and operator action.
+
+| Log | What it records |
+|---|---|
+| `logs/audit.jsonl` | Live bot and operator actions |
+| `logs/audit_dry_run.jsonl` | Dry runs |
+| `logs/audit_watchdog.jsonl` | Watchdog |
+| `artifacts/research_audit.jsonl` | Backtests and sweeps |
+
+```powershell
+.venv\Scripts\python main.py audit-verify
+```
+```powershell
+.venv\Scripts\python main.py flatten --reason "manual emergency stop" --yes
+```
+```powershell
+.venv\Scripts\python main.py state-snapshots
+```
+```powershell
+.venv\Scripts\python main.py state-restore <snapshot> --reason "roll back after bad restart"
+```
+```powershell
+.venv\Scripts\python main.py reset-kill --reason "reviewed drawdown, resuming on demo"
+```
+
+`audit-verify` detects any edited, deleted or reordered record. `flatten` closes every bot position. `state-snapshots` lists the snapshots taken at each bot start. `reset-kill` prompts for `KILL_RESET_CODE`.
+
+Rollback layers:
+- After every order, the bot checks that the position exists with SL/TP. If the SL is missing it is re-applied, or the position is closed.
+- Positions without a stop loss are protected every poll.
+- State files are written atomically with 3 backups. A corrupt risk state **fails closed**.
+- Only one bot instance can run at a time.
+- Bad `.env` values are refused, with hard caps: at most 2% risk per trade, 10% daily loss and 50% drawdown.
+
+See [AUDIT.md](AUDIT.md) for the full list of findings and fixes.
+
 ## Security
 
-An MT5 demo password was committed in earlier history (commit `11958b3` and before). **Change that account's password.** Credentials now live only in `.env`, which is gitignored.
+An MT5 demo password was committed in earlier history (commit `11958b3` and before). **Change that account's password.**
+- Credentials now live only in `.env`, which is gitignored.
+- They are redacted from all logs, audit records and alerts.
+- Dependencies are checked with `pip-audit -r requirements.txt`.

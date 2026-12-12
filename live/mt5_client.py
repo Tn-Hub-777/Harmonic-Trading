@@ -161,17 +161,58 @@ class MT5Client:
         return OrderResult(ok, int(result.retcode), str(result.comment), int(getattr(result, "order", 0) or 0),
                            float(getattr(result, "price", 0.0) or 0.0), float(getattr(result, "volume", 0.0) or 0.0))
 
-    def market_order(self, direction: str, lots: float, sl: float, tp: float, comment: str = "harmonic") -> OrderResult:
+    def trading_allowed(self) -> tuple[bool, str]:
+        term, acct = self.mt5.terminal_info(), self.mt5.account_info()
+        if term is not None and getattr(term, "trade_allowed", True) is False:
+            return False, "algo trading disabled in the MT5 terminal (enable 'Algo Trading')"
+        if acct is not None and getattr(acct, "trade_allowed", True) is False:
+            return False, "trading not allowed on this account"
+        return True, ""
+
+    def min_stop_distance(self) -> float:
+        info = self.mt5.symbol_info(self.symbol)
+        return float(getattr(info, "trade_stops_level", 0) or 0) * float(info.point)
+
+    def build_market_request(self, direction: str, lots: float, sl: float, tp: float, comment: str) -> dict:
         tick = self.tick()
         long = direction == "long"
-        request = {
+        return {
             "action": self.mt5.TRADE_ACTION_DEAL, "symbol": self.symbol, "volume": float(lots),
             "type": self.mt5.ORDER_TYPE_BUY if long else self.mt5.ORDER_TYPE_SELL,
             "price": float(tick.ask if long else tick.bid), "sl": float(sl), "tp": float(tp),
             "deviation": self.deviation, "magic": self.magic, "comment": comment[:31],
             "type_time": self.mt5.ORDER_TIME_GTC, "type_filling": self._filling_mode(),
         }
+
+    def check_request(self, request: dict) -> tuple[bool, str]:
+        """Broker-side pre-validation (margin, stops, volume) without placing anything."""
+        check = getattr(self.mt5, "order_check", None)
+        if check is None:
+            return True, "order_check unavailable"
+        result = check(request)
+        if result is None:
+            return False, f"order_check failed: {self.mt5.last_error()}"
+        if int(result.retcode) not in (0, int(self.mt5.TRADE_RETCODE_DONE)):
+            return False, f"order_check retcode {result.retcode}: {getattr(result, 'comment', '')}"
+        return True, "ok"
+
+    def send_request(self, request: dict) -> OrderResult:
         return self._send(request)
+
+    def market_order(self, direction: str, lots: float, sl: float, tp: float, comment: str = "harmonic") -> OrderResult:
+        return self._send(self.build_market_request(direction, lots, sl, tp, comment))
+
+    def modify_sltp(self, position, sl: float, tp: float) -> OrderResult:
+        request = {"action": self.mt5.TRADE_ACTION_SLTP, "symbol": self.symbol, "position": int(position.ticket),
+                   "sl": float(sl), "tp": float(tp), "magic": self.magic}
+        return self._send(request)
+
+    def closing_deals(self, position_ticket: int) -> list:
+        getter = getattr(self.mt5, "history_deals_get", None)
+        if getter is None:
+            return []
+        deals = getter(position=int(position_ticket)) or ()
+        return [d for d in deals if getattr(d, "entry", None) == getattr(self.mt5, "DEAL_ENTRY_OUT", 1)]
 
     def close_position(self, position, comment: str = "close") -> OrderResult:
         tick = self.tick()

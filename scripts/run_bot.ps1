@@ -12,6 +12,13 @@ if ($DryRun) { $botArgs += "--dry-run" }
 while ($true) {
     Add-Content -Path (Join-Path $root "logs\supervisor.log") -Value "$(Get-Date -Format o) starting bot $($botArgs -join ' ')"
     & $python @botArgs
-    Add-Content -Path (Join-Path $root "logs\supervisor.log") -Value "$(Get-Date -Format o) bot exited with code $LASTEXITCODE; restarting in 30s"
+    $code = $LASTEXITCODE
+    if ($code -eq 2) {
+        # Exit code 2 = refused for a safety/configuration reason (bad .env, real account without gates,
+        # second instance). Restarting would not fix it - a human must look at logs\bot.log.
+        Add-Content -Path (Join-Path $root "logs\supervisor.log") -Value "$(Get-Date -Format o) bot refused to start (exit 2); NOT restarting - see logs\bot.log"
+        exit 2
+    }
+    Add-Content -Path (Join-Path $root "logs\supervisor.log") -Value "$(Get-Date -Format o) bot exited with code $code; restarting in 30s"
     Start-Sleep -Seconds 30
 }

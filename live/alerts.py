@@ -33,6 +33,9 @@ class Alerter:
         log.log(logging.ERROR if level in {"CRITICAL", "HALT"} else logging.WARNING, text)
         if not self.enabled:
             return False
+        if self.discord_webhook and not self.discord_webhook.startswith("https://"):
+            log.warning("DISCORD_WEBHOOK_URL must be https - alert not sent")
+            return False
         try:
             if self.telegram_token and self.telegram_chat_id:
                 data = urllib.parse.urlencode({"chat_id": self.telegram_chat_id, "text": text}).encode()
@@ -44,5 +47,11 @@ class Alerter:
                 urllib.request.urlopen(req, timeout=10)
             return True
         except Exception as exc:  # alerting must never crash the bot
-            log.warning("Alert delivery failed: %s", exc)
+            log.warning("Alert delivery failed: %s", self._redact(str(exc)))
             return False
+
+    def _redact(self, text: str) -> str:
+        for secret in (self.telegram_token, self.discord_webhook):
+            if secret:
+                text = text.replace(secret, "***REDACTED***")
+        return text

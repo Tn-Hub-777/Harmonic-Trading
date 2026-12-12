@@ -5,8 +5,14 @@
     python main.py scan      [--timeframe 15m]               list detected patterns to CSV
     python main.py live      [--dry-run]                     run the MT5 bot (demo unless gated)
     python main.py status                                    kill switch + heartbeat + last journal rows
-    python main.py reset-kill --code <KILL_RESET_CODE>       clear a latched kill switch
+    python main.py reset-kill --reason "..."                 clear a latched kill switch (prompts for the code)
+    python main.py flatten --reason "..." --yes              EMERGENCY: close every bot position now
+    python main.py audit-verify                              check the audit logs' hash chains
+    python main.py state-snapshots                           list state rollback points
+    python main.py state-restore <name> --reason "..."       roll bot state back to a snapshot
     python main.py watchdog                                  external heartbeat monitor
+
+Exit code 2 = refused for a safety/configuration reason (the supervisor will not auto-restart).
     python main.py research  [...]                           legacy NN/bandit research pipeline (opt-in)
 """
 from __future__ import annotations
@@ -49,10 +55,15 @@ def _bt_and_costs(args):
 
 
 def cmd_backtest(args) -> int:
-    from trading.research import run_backtest
+    from trading.research import HoldoutReuseError, run_backtest
     bt, costs = _bt_and_costs(args)
-    report = run_backtest(ROOT / "data", ROOT / "artifacts", args.timeframe, _strategy_config(args), bt, costs,
-                          dataset="holdout" if args.holdout else "dev", max_rows=args.max_rows)
+    try:
+        report = run_backtest(ROOT / "data", ROOT / "artifacts", args.timeframe, _strategy_config(args), bt, costs,
+                              dataset="holdout" if args.holdout else "dev", max_rows=args.max_rows,
+                              allow_holdout_reuse=args.allow_holdout_reuse, reason=args.reason)
+    except HoldoutReuseError as exc:
+        print(f"REFUSED: {exc}")
+        return 2
     s = report["summary"]
     print(json.dumps({k: report[k] for k in ("dataset", "timeframe", "execution", "cost_stress", "folds",
                                              "overfitting", "gates")}, indent=2, default=str))
@@ -90,21 +101,39 @@ def cmd_scan(args) -> int:
     return 0
 
 
+def _settings_or_exit():
+    from live.settings import SettingsError, load_settings
+    try:
+        settings = load_settings(ROOT)
+        settings.validate()
+    except SettingsError as exc:
+        print(f"REFUSED: {exc}")
+        return None
+    return settings
+
+
 def cmd_live(args) -> int:
     from live.journal import setup_logging
     from live.mt5_client import MT5Client
-    from live.runner import LiveBot
-    from live.settings import load_settings
-    settings = load_settings(ROOT)
+    from live.runner import LiveBot, LiveGuardError
+    from trading.audit import make_redactor
+    from trading.instance_lock import InstanceLockError
+    settings = _settings_or_exit()
+    if settings is None:
+        return 2
     if args.timeframe:
         settings.timeframe = args.timeframe
-    setup_logging(settings.log_dir, "bot")
+    setup_logging(settings.log_dir, "bot", redact=make_redactor(settings.secrets()))
     if settings.login is None:
         logging.warning("MT5_LOGIN not set - attaching to whatever account the open MT5 terminal is logged into.")
     client = MT5Client(settings.login, settings.password, settings.server, settings.terminal_path,
                        magic=settings.magic, deviation_points=settings.deviation_points)
     strat = _strategy_config(args)
-    LiveBot(settings, client, strategy_config=strat, dry_run=args.dry_run).run_forever(args.iterations)
+    try:
+        LiveBot(settings, client, strategy_config=strat, dry_run=args.dry_run).run_forever(args.iterations)
+    except (LiveGuardError, InstanceLockError) as exc:
+        logging.error("REFUSED: %s", exc)
+        return 2
     return 0
 
 
@@ -116,24 +145,109 @@ def cmd_status(args) -> int:
     print("Kill switch:", risk.read_text(encoding="utf-8") if risk.exists() else "no state yet")
     age = heartbeat_age_seconds(s.state_dir / "heartbeat.json")
     print("Heartbeat age:", "none" if age is None else f"{age:.0f}s")
-    journal = s.log_dir / "journal.jsonl"
-    if journal.exists():
-        print("Last journal entries:")
-        for line in journal.read_text(encoding="utf-8").splitlines()[-10:]:
-            print("  ", line)
+    from trading.audit import AuditLog
+    audit_path = s.log_dir / "audit.jsonl"
+    if audit_path.exists():
+        print("Last audit records:")
+        for rec in AuditLog(audit_path, "status").tail(10):
+            print(f"  #{rec['seq']} {rec['ts']} {rec['event']}: {rec['reason']}")
     return 0
 
 
+def _operator_audit(s):
+    from trading.audit import AuditLog, make_redactor
+    return AuditLog(s.log_dir / "audit.jsonl", actor="operator", redact=make_redactor(s.secrets()))
+
+
 def cmd_reset_kill(args) -> int:
+    import getpass
+    from dataclasses import asdict
     from live.risk import KillSwitch
     from live.settings import load_settings
     s = load_settings(ROOT)
     ks = KillSwitch(s.state_dir / "risk_state.json", s.daily_loss_limit, s.max_drawdown_limit)
-    if ks.reset(args.code, s.kill_reset_code, args.equity):
-        print("Kill switch reset. Peak equity re-based" + (f" to {args.equity}" if args.equity else "") + ".")
+    before = asdict(ks.state)
+    code = args.code if args.code is not None else getpass.getpass("KILL_RESET_CODE: ")
+    audit = _operator_audit(s)
+    if ks.reset(code, s.kill_reset_code, args.equity):
+        audit.record("kill_reset", args.reason, before=before, after=asdict(ks.state), equity=args.equity)
+        print("Kill switch reset. Peak equity re-based to " + (str(args.equity) if args.equity else
+              "the next equity reading") + ".")
         return 0
+    audit.record("kill_reset_refused", "wrong or missing reset code", attempted_reason=args.reason)
     print("Reset refused: wrong code, or KILL_RESET_CODE is not set in .env.")
     return 1
+
+
+def cmd_flatten(args) -> int:
+    from live.mt5_client import MT5Client
+    from live.settings import load_settings
+    if not args.yes:
+        print("Refusing without --yes: this closes every position opened by the bot (magic number) at market.")
+        return 2
+    s = load_settings(ROOT)
+    audit = _operator_audit(s)
+    client = MT5Client(s.login, s.password, s.server, s.terminal_path, magic=s.magic,
+                       deviation_points=s.deviation_points)
+    client.connect()
+    client.resolve_symbol(s.symbol)
+    positions = client.positions()
+    audit.record("flatten_requested", args.reason, positions=[int(p.ticket) for p in positions])
+    failures = 0
+    for p in positions:
+        res = client.close_position(p, comment="operator_flatten")
+        audit.record("close", f"operator flatten: {args.reason}", ticket=int(p.ticket), ok=res.ok,
+                     retcode=res.retcode, comment=res.comment)
+        failures += 0 if res.ok else 1
+        print(f"ticket {p.ticket}: {'closed' if res.ok else 'FAILED ' + res.comment}")
+    client.shutdown()
+    print(f"{len(positions) - failures}/{len(positions)} positions closed.")
+    return 1 if failures else 0
+
+
+def cmd_audit_verify(args) -> int:
+    from trading.audit import verify_audit_log
+    files = [Path(args.file)] if args.file else sorted((ROOT / "logs").glob("audit*.jsonl")) + \
+        sorted((ROOT / "artifacts").glob("*audit*.jsonl"))
+    bad = 0
+    for f in files:
+        ok, n, msg = verify_audit_log(f)
+        bad += 0 if ok else 1
+        print(f"{'OK  ' if ok else 'FAIL'} {f.relative_to(ROOT) if f.is_relative_to(ROOT) else f}: {msg}")
+    if not files:
+        print("No audit logs found yet.")
+    return 1 if bad else 0
+
+
+def cmd_state_snapshots(args) -> int:
+    from live.settings import load_settings
+    from trading.statestore import list_snapshots
+    s = load_settings(ROOT)
+    snaps = list_snapshots(s.state_dir)
+    for snap in snaps:
+        print(snap.name, "->", ", ".join(sorted(p.name for p in snap.glob("*.json"))))
+    if not snaps:
+        print("No snapshots yet (one is taken every time the bot starts).")
+    return 0
+
+
+def cmd_state_restore(args) -> int:
+    from live.settings import load_settings
+    from trading.instance_lock import InstanceLock, InstanceLockError
+    from trading.statestore import restore_snapshot
+    s = load_settings(ROOT)
+    try:
+        with InstanceLock(s.state_dir / "bot.lock"):
+            restored = restore_snapshot(s.state_dir, args.name)
+    except InstanceLockError:
+        print("REFUSED: stop the bot before restoring state.")
+        return 2
+    except FileNotFoundError as exc:
+        print(f"REFUSED: {exc}")
+        return 2
+    _operator_audit(s).record("state_restore", args.reason, snapshot=args.name, files=restored)
+    print(f"Restored {restored} from {args.name} (previous state saved as a pre_restore snapshot).")
+    return 0
 
 
 def cmd_watchdog(args) -> int:
@@ -143,8 +257,10 @@ def cmd_watchdog(args) -> int:
     from live.watchdog import run_watchdog
     s = load_settings(ROOT)
     setup_logging(s.log_dir, "watchdog")
+    from trading.audit import AuditLog, make_redactor
     run_watchdog(s.state_dir / "heartbeat.json", Alerter(s.telegram_token, s.telegram_chat_id, s.discord_webhook),
-                 max_age_seconds=args.max_age)
+                 max_age_seconds=args.max_age,
+                 audit=AuditLog(s.log_dir / "audit_watchdog.jsonl", "watchdog", make_redactor(s.secrets())))
     return 0
 
 
@@ -167,6 +283,9 @@ def build_parser() -> argparse.ArgumentParser:
         if name == "backtest":
             p.add_argument("--holdout", action="store_true",
                            help="evaluate the untouched last 20%% of data ONCE and write go_live_gates.json")
+            p.add_argument("--allow-holdout-reuse", action="store_true",
+                           help="run the holdout again anyway (recorded; live guard will refuse real money)")
+            p.add_argument("--reason", default="backtest run", help="why you are running this (audit log)")
         p.set_defaults(func=func)
 
     p = sub.add_parser("scan", help="detect patterns and save to CSV")
@@ -182,9 +301,26 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("status", help="show kill switch, heartbeat and journal").set_defaults(func=cmd_status)
 
     p = sub.add_parser("reset-kill", help="clear a latched kill switch")
-    p.add_argument("--code", required=True)
+    p.add_argument("--code", help="reset code (omit to be prompted - keeps it out of shell history)")
+    p.add_argument("--reason", required=True, help="why it is safe to resume (audit log)")
     p.add_argument("--equity", type=float, help="re-base peak equity to this value")
     p.set_defaults(func=cmd_reset_kill)
+
+    p = sub.add_parser("flatten", help="EMERGENCY: close all bot positions")
+    p.add_argument("--reason", required=True)
+    p.add_argument("--yes", action="store_true", help="confirm")
+    p.set_defaults(func=cmd_flatten)
+
+    p = sub.add_parser("audit-verify", help="verify audit log hash chains")
+    p.add_argument("--file")
+    p.set_defaults(func=cmd_audit_verify)
+
+    sub.add_parser("state-snapshots", help="list state rollback points").set_defaults(func=cmd_state_snapshots)
+
+    p = sub.add_parser("state-restore", help="restore bot state from a snapshot (bot must be stopped)")
+    p.add_argument("name")
+    p.add_argument("--reason", required=True)
+    p.set_defaults(func=cmd_state_restore)
 
     p = sub.add_parser("watchdog", help="alert if the bot stops heart-beating")
     p.add_argument("--max-age", type=float, default=300.0)

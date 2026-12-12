@@ -3,15 +3,17 @@
 * Checked BEFORE every new entry. Closing / risk-reducing actions are never blocked.
 * Daily loss breach  -> no new entries for the rest of the server day + flatten.
 * Max drawdown breach -> LATCHED halt + flatten. Survives restarts (state file).
-  Only ``python main.py reset-kill --code <KILL_RESET_CODE>`` clears it.
-* Thresholds come from .env and are meant to be set before deployment, not
-  loosened during a drawdown.
+  Only ``python main.py reset-kill`` with the KILL_RESET_CODE clears it.
+* FAIL CLOSED: if the state file and all its backups are unreadable, the switch
+  starts latched - an unknown risk state never permits trading.
 """
 from __future__ import annotations
 
-import json
-from dataclasses import asdict, dataclass
+import hmac
+from dataclasses import asdict, dataclass, fields
 from pathlib import Path
+
+from trading.statestore import load_json, save_json
 
 
 @dataclass(slots=True)
@@ -22,6 +24,7 @@ class RiskState:
     halted_today: bool = False
     latched: bool = False
     reason: str = ""
+    rebase_pending: bool = False
 
 
 class KillSwitch:
@@ -31,34 +34,41 @@ class KillSwitch:
         self.path = Path(path)
         self.daily_loss_limit = daily_loss_limit
         self.max_drawdown_limit = max_drawdown_limit
+        self.load_source = "missing"
         self.state = self._load()
 
     def _load(self) -> RiskState:
-        if self.path.exists():
-            return RiskState(**json.loads(self.path.read_text(encoding="utf-8")))
-        return RiskState()
+        raw, source = load_json(self.path)
+        self.load_source = source
+        if raw is None:
+            if source == "corrupt":
+                return RiskState(latched=True, reason="risk state file unreadable - failing closed")
+            return RiskState()
+        known = {f.name for f in fields(RiskState)}
+        return RiskState(**{k: v for k, v in raw.items() if k in known})
 
     def _save(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(asdict(self.state), indent=2), encoding="utf-8")
-        tmp.replace(self.path)
+        save_json(self.path, asdict(self.state))
 
-    def update(self, equity: float, day: str) -> str | None:
+    def update(self, equity: float, day: str | None) -> str | None:
         """Feed current equity. Returns "halt_day" / "latch" when a NEW breach happens."""
         s = self.state
-        if s.day != day:
+        if s.rebase_pending:
+            s.peak_equity, s.day_start_equity, s.rebase_pending = equity, equity, False
+        if day and s.day != day:
             s.day, s.day_start_equity, s.halted_today = day, equity, False
+            if not s.latched:
+                s.reason = ""
         s.peak_equity = max(s.peak_equity, equity)
         event = None
         if not s.latched and s.peak_equity > 0 and equity <= s.peak_equity * (1 - self.max_drawdown_limit):
             s.latched = True
             s.reason = f"drawdown {1 - equity / s.peak_equity:.2%} from peak {s.peak_equity:.2f}"
             event = "latch"
-        elif (not s.halted_today and s.day_start_equity > 0
+        elif (not s.latched and not s.halted_today and s.day_start_equity > 0
               and equity <= s.day_start_equity * (1 - self.daily_loss_limit)):
             s.halted_today = True
-            s.reason = f"daily loss {1 - equity / s.day_start_equity:.2%} on {day}"
+            s.reason = f"daily loss {1 - equity / s.day_start_equity:.2%} on {s.day}"
             event = "halt_day"
         self._save()
         return event
@@ -71,7 +81,7 @@ class KillSwitch:
         return True, ""
 
     def reset(self, code: str, expected_code: str, current_equity: float | None = None) -> bool:
-        if not expected_code or code != expected_code:
+        if not expected_code or not hmac.compare_digest(str(code).encode(), str(expected_code).encode()):
             return False
         self.state.latched = False
         self.state.halted_today = False
@@ -79,5 +89,9 @@ class KillSwitch:
         if current_equity is not None:
             self.state.peak_equity = current_equity
             self.state.day_start_equity = current_equity
+        else:
+            # Without this the switch would re-latch on the very next update, because
+            # equity is still below the old peak.
+            self.state.rebase_pending = True
         self._save()
         return True

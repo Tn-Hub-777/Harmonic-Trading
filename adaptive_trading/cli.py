@@ -144,5 +144,10 @@ def main(argv: list[str] | None = None) -> int:
 
     pipeline = TradingResearchPipeline(repo_root=args.repo_root, config=config)
     metrics = pipeline.run()
+    from dataclasses import asdict
+    from trading.audit import AuditLog
+    AuditLog(pipeline.output_dir / "research_audit.jsonl", actor="research").record(
+        "research_pipeline", "legacy NN/bandit research run (R units, no costs - research only)",
+        config=asdict(config), backtest=metrics.get("backtest"))
     print(json.dumps(metrics, indent=2, default=str))
     return 0

@@ -8,7 +8,8 @@ import pandas as pd
 class FakeMT5:
     TIMEFRAME_M1, TIMEFRAME_M5, TIMEFRAME_M15, TIMEFRAME_M30, TIMEFRAME_H1, TIMEFRAME_H4 = 1, 5, 15, 30, 16385, 16388
     ACCOUNT_TRADE_MODE_DEMO, ACCOUNT_TRADE_MODE_REAL = 0, 2
-    TRADE_ACTION_DEAL = 1
+    TRADE_ACTION_DEAL, TRADE_ACTION_SLTP = 1, 6
+    DEAL_ENTRY_IN, DEAL_ENTRY_OUT = 0, 1
     ORDER_TYPE_BUY, ORDER_TYPE_SELL = 0, 1
     POSITION_TYPE_BUY, POSITION_TYPE_SELL = 0, 1
     ORDER_FILLING_FOK, ORDER_FILLING_IOC, ORDER_FILLING_RETURN = 0, 1, 2
@@ -27,6 +28,10 @@ class FakeMT5:
         self.fail_init = 0
         self.tick_time = 1_700_000_000
         self.bid, self.ask = 2000.0, 2000.25
+        self.check_retcode = 0        # order_check result
+        self.strip_sl = False         # broker "forgets" the SL on fill
+        self.fail_sltp = False        # SL/TP modification rejected
+        self.closed_deals = {}
 
     # connection
     def initialize(self, **kwargs):
@@ -43,7 +48,7 @@ class FakeMT5:
         return (1, "fake")
 
     def terminal_info(self):
-        return SimpleNamespace() if self.initialized else None
+        return SimpleNamespace(trade_allowed=True) if self.initialized else None
 
     def account_info(self):
         if not self.initialized:
@@ -60,7 +65,7 @@ class FakeMT5:
             return None
         return SimpleNamespace(name=name, trade_contract_size=100.0, point=0.01, digits=2, volume_min=0.01,
                                volume_step=0.01, volume_max=100.0, trade_tick_value=1.0, trade_tick_size=0.01,
-                               filling_mode=2)
+                               filling_mode=2, trade_stops_level=0)
 
     def symbol_select(self, name, enable):
         self.selected.add(name)
@@ -85,7 +90,35 @@ class FakeMT5:
     def positions_get(self, symbol=None):
         return tuple(self.open_positions)
 
+    def order_check(self, request):
+        return SimpleNamespace(retcode=self.check_retcode, comment="fake check")
+
+    def history_deals_get(self, position=None):
+        return tuple(self.closed_deals.get(position, ()))
+
+    def broker_close(self, ticket, reason=4, profit=-10.0):
+        """Simulate the broker closing a position (e.g. stop loss hit)."""
+        pos = next(p for p in self.open_positions if p.ticket == ticket)
+        self.open_positions.remove(pos)
+        self.closed_deals[ticket] = [SimpleNamespace(entry=self.DEAL_ENTRY_OUT, price=pos.sl, profit=profit,
+                                                     reason=reason, comment="[sl]")]
+
     def order_send(self, request):
         self.orders.append(request)
-        return SimpleNamespace(retcode=self.TRADE_RETCODE_DONE, comment="done", order=len(self.orders),
+        ticket = 1000 + len(self.orders)
+        if request["action"] == self.TRADE_ACTION_SLTP:
+            if self.fail_sltp:
+                return SimpleNamespace(retcode=10016, comment="invalid stops", order=0, price=0.0, volume=0.0)
+            for p in self.open_positions:
+                if p.ticket == request["position"]:
+                    p.sl, p.tp = request["sl"], request["tp"]
+            return SimpleNamespace(retcode=self.TRADE_RETCODE_DONE, comment="done", order=0, price=0.0, volume=0.0)
+        if "position" in request:
+            self.open_positions = [p for p in self.open_positions if p.ticket != request["position"]]
+        else:
+            self.open_positions.append(SimpleNamespace(
+                ticket=ticket, type=request["type"], volume=request["volume"],
+                sl=0.0 if self.strip_sl else request["sl"], tp=request["tp"], magic=request["magic"],
+                time=self.tick_time, price_open=request["price"]))
+        return SimpleNamespace(retcode=self.TRADE_RETCODE_DONE, comment="done", order=ticket,
                                price=request["price"], volume=request["volume"])
